@@ -39,3 +39,10 @@
 
 # debug information files
 *.dwo
+/.vs
+/PID/x64/Debug
+/PID.slnx
+/PID.vcxproj
+/PID.vcxproj.filters
+/PID.vcxproj.user
+/.gitignore
