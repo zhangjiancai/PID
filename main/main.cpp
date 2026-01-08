@@ -45,6 +45,13 @@ constexpr float SIM_DT = 0.05f;           ///< 仿真步长（秒）
 constexpr float TIME_WINDOW = 10.0f;      ///< 图表时间窗口（秒）
 constexpr float INTEGRAL_LIMIT = 10.0f;   ///< 积分项限幅
 
+// 窗口设计尺寸
+constexpr int DESIGN_WIDTH = 1000;
+constexpr int DESIGN_HEIGHT = 600;
+// 最小窗口尺寸（逻辑像素）
+constexpr int MIN_WINDOW_WIDTH = 600;
+constexpr int MIN_WINDOW_HEIGHT = 400;
+
 // ========================
 // 全局变量
 // ========================
@@ -62,6 +69,17 @@ HWND g_hwndKdValue = nullptr;
 HWND g_hwndSetpointValue = nullptr;
 HWND g_hwndTauValue = nullptr;
 HFONT g_hFont = nullptr;
+// 静态文本标签句柄
+HWND g_hwndKpLabel = nullptr;
+HWND g_hwndKiLabel = nullptr;
+HWND g_hwndKdLabel = nullptr;
+HWND g_hwndSetpointLabel = nullptr;
+HWND g_hwndTauLabel = nullptr;
+
+
+// DPI 缩放因子
+float g_scaleX = 1.0f;
+float g_scaleY = 1.0f;
 
 // PID 参数
 float g_Kp = 1.0f;
@@ -143,7 +161,7 @@ void ResetSimulation() {
     if (IsWindow(g_hwndSetpoint)) SendMessage(g_hwndSetpoint, TBM_SETPOS, TRUE, 100);
     if (IsWindow(g_hwndTau)) SendMessage(g_hwndTau, TBM_SETPOS, TRUE, 100);
 
-    UpdateParamsFromSliders(); // 刷新显示
+    UpdateParamsFromSliders();
 }
 
 // ========================
@@ -176,6 +194,70 @@ void UpdateParamsFromSliders() {
     UpdateLabel(g_hwndKdValue, L"%.3f", g_Kd);
     UpdateLabel(g_hwndSetpointValue, L"%.2f", g_setpoint);
     UpdateLabel(g_hwndTauValue, L"%.2f", g_plantTau);
+}
+/**
+ * @brief 将设计分辨率下的坐标/尺寸转换为当前窗口的实际值
+ */
+inline int ToActualX(int x) { return static_cast<int>(x * g_scaleX + 0.5f); }
+inline int ToActualY(int y) { return static_cast<int>(y * g_scaleY + 0.5f); }
+inline int ToActualWidth(int w) { return static_cast<int>(w * g_scaleX + 0.5f); }
+inline int ToActualHeight(int h) { return static_cast<int>(h * g_scaleY + 0.5f); }
+/**
+ * @brief 根据当前窗口尺寸更新所有控件位置和大小
+ */
+void UpdateLayout(HWND hwnd) {
+    RECT rc;
+    if (!GetClientRect(hwnd, &rc)) return;
+
+    const int width = rc.right - rc.left;
+    const int height = rc.bottom - rc.top;
+
+    // 计算缩放因子（基于设计分辨率）
+    g_scaleX = static_cast<float>(width) / DESIGN_WIDTH;
+    g_scaleY = static_cast<float>(height) / DESIGN_HEIGHT;
+
+    // 宏简化代码
+#define SET_POS(h, x, y, w, hgt) \
+    if (IsWindow(h)) SetWindowPos(h, nullptr, \
+        ToActualX(x), ToActualY(y), \
+        ToActualWidth(w), ToActualHeight(hgt), \
+        SWP_NOZORDER | SWP_NOACTIVATE)
+
+    // 滑块（原始位置: x=20, y=40/90/140/250/300, w=200, h=30）
+    SET_POS(g_hwndKp, 20, 40, 200, 30);
+    SET_POS(g_hwndKi, 20, 90, 200, 30);
+    SET_POS(g_hwndKd, 20, 140, 200, 30);
+    SET_POS(g_hwndSetpoint, 20, 250, 200, 30);
+    SET_POS(g_hwndTau, 20, 300, 200, 30);
+
+    // 静态文本标签（宽50-80，高20）
+    SET_POS(g_hwndKpValue, 100, 20, 60, 20);
+    SET_POS(g_hwndKiValue, 100, 70, 60, 20);
+    SET_POS(g_hwndKdValue, 100, 120, 60, 20);
+    SET_POS(g_hwndSetpointValue, 100, 230, 60, 20);
+    SET_POS(g_hwndTauValue, 100, 280, 60, 20);
+
+    // 静态文本标签（宽50-80，高20）
+    SET_POS(g_hwndKpLabel, 20, 20, 50, 20);
+    SET_POS(g_hwndKiLabel, 20, 70, 50, 20);
+    SET_POS(g_hwndKdLabel, 20, 120, 50, 20);
+    SET_POS(g_hwndSetpointLabel, 20, 230, 80, 20);
+    SET_POS(g_hwndTauLabel, 20, 280, 50, 20);
+
+    // 按钮
+    SET_POS(g_hwndResetBtn, 20, 170, 150, 30);
+    SET_POS(g_hwndPauseBtn, 20, 200, 150, 30);
+
+    // 图表（原始: x=250, y=20, w=620, h=420）
+    SET_POS(g_hwndChart, 250, 20, 620, 420);
+
+#undef SET_POS
+
+    // 强制立即重绘图表，避免缩放重影
+    if (IsWindow(g_hwndChart)) {
+        RedrawWindow(g_hwndChart, nullptr, nullptr,
+            RDW_INVALIDATE | RDW_UPDATENOW | RDW_ERASE);
+    }
 }
 
 // ========================
@@ -335,8 +417,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE: {
         InitCommonControls();
-
-        g_hFont = CreateFont(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        int dpi = GetDpiForWindow(hwnd);
+        int fontSize = MulDiv(16, dpi, 96); // 16 是 96 DPI 下的字号
+        g_hFont = CreateFont(fontSize, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
             DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
 
@@ -367,11 +450,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         SendMessage(g_hwndTau, TBM_SETPOS, TRUE, 100);
 
         // 标签
-        CreateWindow(L"STATIC", L"Kp:", WS_CHILD | WS_VISIBLE, 20, 20, 50, 20, hwnd, nullptr, nullptr, nullptr);
-        CreateWindow(L"STATIC", L"Ki:", WS_CHILD | WS_VISIBLE, 20, 70, 50, 20, hwnd, nullptr, nullptr, nullptr);
-        CreateWindow(L"STATIC", L"Kd:", WS_CHILD | WS_VISIBLE, 20, 120, 50, 20, hwnd, nullptr, nullptr, nullptr);
-        CreateWindow(L"STATIC", L"Setpoint:", WS_CHILD | WS_VISIBLE, 20, 230, 80, 20, hwnd, nullptr, nullptr, nullptr);
-        CreateWindow(L"STATIC", L"Tau:", WS_CHILD | WS_VISIBLE, 20, 280, 50, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndKpLabel = CreateWindow(L"STATIC", L"Kp:", WS_CHILD | WS_VISIBLE, 20, 20, 50, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndKiLabel = CreateWindow(L"STATIC", L"Ki:", WS_CHILD | WS_VISIBLE, 20, 70, 50, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndKdLabel = CreateWindow(L"STATIC", L"Kd:", WS_CHILD | WS_VISIBLE, 20, 120, 50, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndSetpointLabel = CreateWindow(L"STATIC", L"Setpoint:", WS_CHILD | WS_VISIBLE, 20, 230, 80, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndTauLabel = CreateWindow(L"STATIC", L"Tau:", WS_CHILD | WS_VISIBLE, 20, 280, 50, 20, hwnd, nullptr, nullptr, nullptr);
+
+        // 设置字体
+        if (g_hFont) {
+            SendMessage(g_hwndKpLabel, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+            SendMessage(g_hwndKiLabel, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+            SendMessage(g_hwndKdLabel, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+            SendMessage(g_hwndSetpointLabel, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+            SendMessage(g_hwndTauLabel, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+        }
+
 
         // 数值显示
         g_hwndKpValue = CreateWindow(L"STATIC", L"1.00", WS_CHILD | WS_VISIBLE, 100, 20, 60, 20, hwnd, nullptr, nullptr, nullptr);
@@ -402,6 +495,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SendMessage(g_hwndKi, WM_SETFONT, (WPARAM)g_hFont, TRUE);
             SendMessage(g_hwndKd, WM_SETFONT, (WPARAM)g_hFont, TRUE);
         }
+
+        UpdateLayout(hwnd);
+        
         break;
     }
 
@@ -460,7 +556,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_ERASEBKGND:
-        return TRUE; // 减少闪烁
+        return DefWindowProc(hwnd, msg, wParam, lParam);
 
     case WM_DESTROY:
         KillTimer(hwnd, 1);
@@ -468,6 +564,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         PostQuitMessage(0);
         break;
 
+    case WM_SIZE:
+		if (wParam != SIZE_MINIMIZED) { // 窗口大小改变
+            UpdateLayout(hwnd);
+        }
+        break;
+
+	case WM_GETMINMAXINFO: { // 设置最小窗口尺寸
+        LPMINMAXINFO mmi = (LPMINMAXINFO)lParam;
+        mmi->ptMinTrackSize.x = MIN_WINDOW_WIDTH;
+        mmi->ptMinTrackSize.y = MIN_WINDOW_HEIGHT;
+        return 0;
+    }
     default:
         return DefWindowProc(hwnd, msg, wParam, lParam);
     }
@@ -501,13 +609,13 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance,
 
     RegisterClassEx(&wc);
 
-    // 创建主窗口（禁用最大化以保持布局）
+    // 创建主窗口
     HWND hwnd = CreateWindow(
         wc.lpszClassName,
         L"PID Controller Simulator - Native Win32",
-        WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX,
+        WS_OVERLAPPEDWINDOW, // ← 允许最大化、拖拽边缘
         CW_USEDEFAULT, CW_USEDEFAULT,
-        900, 500,
+        DESIGN_WIDTH, DESIGN_HEIGHT,
         nullptr, nullptr, hInstance, nullptr
     );
 
