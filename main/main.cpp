@@ -1,20 +1,35 @@
 // =============================================================================
 // 文件: main.cpp
-// 功能: 原生 Windows PID 控制器模拟器（Win32 + GDI+）
-// 特性:
-//   - 实时调节 Kp, Ki, Kd（滑块）
-//   - 显示设定值、过程变量、控制输出三条曲线
-//   - 自动 Y 轴缩放 + 网格线，使响应变化更明显
-//   - 固定时间窗口（10秒），数据向左滚动
-//   - 支持 Pause / Resume / Reset 操作
-//   - 双缓冲绘图，消除闪烁
-//   - 高 DPI 感知（Per-Monitor V2）
+// 功能: 原生 Windows 平台下的 PID 控制器实时仿真与可视化工具（基于 Win32 API + GDI+）
+// 
+// 核心特性:
+//    实时交互式调节 PID 参数（Kp, Ki, Kd）——通过滑块即时调整并生效
+//    双被控对象模型支持：
+//        - 一阶惯性系统（时间常数 Tau）
+//        - 二阶振荡系统（自然频率 Omega_n + 阻尼比 Zeta）
+//    动态曲线绘制：同时显示设定值（Setpoint）、过程变量（PV）和控制输出（U）
+//    智能 Y 轴自动缩放：根据 PV 与 U 的实际范围动态调整，突出响应细节
+//    固定时间窗口（10 秒）滚动显示，数据向左平移，保持最新动态可见
+//    完整仿真控制：支持暂停（Pause）、继续（Resume）、重置（Reset）操作
+//    高性能绘图：采用双缓冲 + GDI+ 抗锯齿，彻底消除闪烁与撕裂
+//    真·高 DPI 支持：Per-Monitor V2 感知，适配多显示器不同缩放比例
+//    响应式布局：窗口大小变化时自动重排所有控件与图表
+//    清晰图例与网格：辅助读取数值，提升可读性
 //
-// 编译要求:
-//   - Visual Studio 2019+
-//   - 项目属性 → 链接器 → 输入 → 附加依赖项:
-//         gdiplus.lib comctl32.lib ole32.lib shcore.lib
+// 编译环境要求:
+//   - 开发工具: Visual Studio 2019 或更高版本
+//   - 项目配置 → 链接器 → 输入 → 附加依赖项需包含:
+//         gdiplus.lib    // GDI+ 图形渲染
+//         comctl32.lib   // 公共控件（如滑块、按钮）
+//         ole32.lib      // COM 初始化（GDI+ 依赖）
+//         shcore.lib     // 高 DPI 感知 API（SetProcessDpiAwarenessContext）
+//
+// 使用说明:
+//   1. 启动后默认为二阶系统模型，可切换至一阶
+//   2. 调整滑块实时修改参数，点击 "Resume" 开始仿真
+//   3. 图表区域自动更新，支持窗口缩放以适应不同屏幕
 // =============================================================================
+
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -41,16 +56,16 @@ using Gdiplus::GdiplusStartupInput;
 // ========================
 // 全局常量
 // ========================
-constexpr float SIM_DT = 0.05f;           ///< 仿真步长（秒）
+constexpr float SIM_DT = 0.01f;           ///< 仿真步长（秒）
 constexpr float TIME_WINDOW = 10.0f;      ///< 图表时间窗口（秒）
 constexpr float INTEGRAL_LIMIT = 10.0f;   ///< 积分项限幅
-
+constexpr size_t MAX_POINTS = 100000;
 // 窗口设计尺寸
 constexpr int DESIGN_WIDTH = 1000;
 constexpr int DESIGN_HEIGHT = 600;
 // 最小窗口尺寸（逻辑像素）
 constexpr int MIN_WINDOW_WIDTH = 600;
-constexpr int MIN_WINDOW_HEIGHT = 400;
+constexpr int MIN_WINDOW_HEIGHT = 450;
 
 // ========================
 // 全局变量
@@ -92,8 +107,28 @@ float g_plantTau = 1.0f;
 float g_integral = 0.0f;
 float g_prevError = 0.0f;
 
-// 被控对象状态
+//选择系统类型
+enum class PlantType {
+    FirstOrder,
+    SecondOrder
+};
+
+PlantType g_plantType = PlantType::SecondOrder;
+
+
+// 一阶系统状态变量
 float g_plantX = 0.0f;
+// 二阶系统状态变量
+float g_plantPos = 0.0f;   // 位置（输出 y）
+float g_plantVel = 0.0f;   // 速度（一阶导）
+
+// 二阶系统参数（复用滑块 Tau，但含义变为自然频率 omega n）
+// 阻尼比 zeta 滑块
+float g_dampingRatio = 0.7f; // zeta belong to (0, 2) 典型范围
+HWND g_hwndSystemType = nullptr;      // ComboBox
+HWND g_hwndDampingLabel = nullptr; //
+HWND g_hwndDampingSlider = nullptr;//
+HWND g_hwndDampingValue = nullptr;//
 
 // 仿真控制
 bool g_isPaused = true;
@@ -129,11 +164,30 @@ float ComputePID(float setpoint, float pv) {
 }
 
 // ========================
-// 更新一阶惯性被控对象: dx/dt = (-x + u) / tau
+// 更新惯性被控对象
 // ========================
 void UpdatePlant(float u) {
-    g_plantX += ((-g_plantX + u) / g_plantTau) * SIM_DT;
+    if (g_plantType == PlantType::FirstOrder) {
+        g_plantX += ((-g_plantX + u) / g_plantTau) * SIM_DT;
+    }
+    else {
+        // 二阶系统：状态 [y, v]
+        const float wn = g_plantTau; // 复用 Tau 作为 omega n
+        const float zeta = g_dampingRatio;
+        const float wn2 = wn * wn;
+
+        const float accel = wn2 * (u - g_plantPos) - 2.0f * zeta * wn * g_plantVel;
+        g_plantVel += accel * SIM_DT;
+        g_plantPos += g_plantVel * SIM_DT;
+    }
 }
+// ========================
+// 统一过程变量（PV）获取函数
+// ========================
+float GetProcessVariable() {
+    return (g_plantType == PlantType::FirstOrder) ? g_plantX : g_plantPos;
+}
+
 
 // ========================
 // 重置整个仿真状态
@@ -141,26 +195,30 @@ void UpdatePlant(float u) {
 void ResetSimulation() {
     g_integral = 0.0f;
     g_prevError = 0.0f;
-    g_plantX = 0.0f;
     g_simTime = 0.0f;
     g_isPaused = true;
+
 
     g_timeVals.clear();
     g_pvVals.clear();
     g_spVals.clear();
     g_uVals.clear();
 
+    g_plantX = 0.0f;
+    g_plantPos = 0.0f;
+    g_plantVel = 0.0f;
+
     if (IsWindow(g_hwndPauseBtn)) {
         SetWindowText(g_hwndPauseBtn, L"Resume");
     }
 
     // 重置滑块位置
-    if (IsWindow(g_hwndKp)) SendMessage(g_hwndKp, TBM_SETPOS, TRUE, 10);
-    if (IsWindow(g_hwndKi)) SendMessage(g_hwndKi, TBM_SETPOS, TRUE, 10);
-    if (IsWindow(g_hwndKd)) SendMessage(g_hwndKd, TBM_SETPOS, TRUE, 10);
-    if (IsWindow(g_hwndSetpoint)) SendMessage(g_hwndSetpoint, TBM_SETPOS, TRUE, 100);
-    if (IsWindow(g_hwndTau)) SendMessage(g_hwndTau, TBM_SETPOS, TRUE, 100);
-
+    //if (IsWindow(g_hwndKp)) SendMessage(g_hwndKp, TBM_SETPOS, TRUE, 50);
+    //if (IsWindow(g_hwndKi)) SendMessage(g_hwndKi, TBM_SETPOS, TRUE, 10);
+    //if (IsWindow(g_hwndKd)) SendMessage(g_hwndKd, TBM_SETPOS, TRUE, 10);
+    //if (IsWindow(g_hwndSetpoint)) SendMessage(g_hwndSetpoint, TBM_SETPOS, TRUE, 100);
+    //if (IsWindow(g_hwndTau)) SendMessage(g_hwndTau, TBM_SETPOS, TRUE, 300);
+    //if (IsWindow(g_hwndDampingSlider)) SendMessage(g_hwndDampingSlider, TBM_SETPOS, TRUE, 30); // 0.3 * 100
     UpdateParamsFromSliders();
 }
 
@@ -170,11 +228,23 @@ void ResetSimulation() {
 void UpdateParamsFromSliders() {
     // 安全检查所有相关窗口是否有效
     if (!IsWindow(g_hwndKp) || !IsWindow(g_hwndKi) || !IsWindow(g_hwndKd) ||
-        !IsWindow(g_hwndSetpoint) || !IsWindow(g_hwndTau) ||
+        !IsWindow(g_hwndSetpoint) || !IsWindow(g_hwndTau) ||!IsWindow(g_hwndDampingSlider)||
+
         !IsWindow(g_hwndKpValue) || !IsWindow(g_hwndKiValue) ||
         !IsWindow(g_hwndKdValue) || !IsWindow(g_hwndSetpointValue) ||
-        !IsWindow(g_hwndTauValue)) {
+        !IsWindow(g_hwndTauValue) || !IsWindow(g_hwndDampingValue)
+        ) {
         return;
+    }
+
+    // 读取系统类型
+    if (IsWindow(g_hwndSystemType)) {
+        int sel = (int)SendMessage(g_hwndSystemType, CB_GETCURSEL, 0, 0);
+        PlantType newType = (sel == 0) ? PlantType::FirstOrder : PlantType::SecondOrder;
+        if (newType != g_plantType) {
+            g_plantType = newType;
+            ResetSimulation(); // 切换模型时重置状态
+        }
     }
 
     g_Kp = static_cast<float>(SendMessage(g_hwndKp, TBM_GETPOS, 0, 0)) / 10.0f;
@@ -182,6 +252,9 @@ void UpdateParamsFromSliders() {
     g_Kd = static_cast<float>(SendMessage(g_hwndKd, TBM_GETPOS, 0, 0)) / 1000.0f;
     g_setpoint = static_cast<float>(SendMessage(g_hwndSetpoint, TBM_GETPOS, 0, 0)) / 100.0f;
     g_plantTau = std::max(0.01f, static_cast<float>(SendMessage(g_hwndTau, TBM_GETPOS, 0, 0)) / 100.0f);
+    int dampInt = (int)SendMessage(g_hwndDampingSlider, TBM_GETPOS, 0, 0);
+    g_dampingRatio = std::clamp(dampInt / 100.0f, 0.01f, 2.0f);
+
 
     auto UpdateLabel = [](HWND hwnd, const wchar_t* format, float value) {
         wchar_t buf[32];
@@ -194,6 +267,16 @@ void UpdateParamsFromSliders() {
     UpdateLabel(g_hwndKdValue, L"%.3f", g_Kd);
     UpdateLabel(g_hwndSetpointValue, L"%.2f", g_setpoint);
     UpdateLabel(g_hwndTauValue, L"%.2f", g_plantTau);
+	UpdateLabel(g_hwndDampingValue, L"%.2f", g_dampingRatio);
+
+    bool isSecondOrder = (g_plantType == PlantType::SecondOrder);
+    ShowWindow(g_hwndDampingLabel, isSecondOrder ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_hwndDampingSlider, isSecondOrder ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_hwndDampingValue, isSecondOrder ? SW_SHOW : SW_HIDE);
+    if (IsWindow(g_hwndTauLabel)) {
+        SetWindowText(g_hwndTauLabel,
+            (g_plantType == PlantType::FirstOrder) ? L"Tau:" : L"Omega_n:");
+    }
 }
 /**
  * @brief 将设计分辨率下的坐标/尺寸转换为当前窗口的实际值
@@ -229,24 +312,28 @@ void UpdateLayout(HWND hwnd) {
     SET_POS(g_hwndKd, 20, 140, 200, 30);
     SET_POS(g_hwndSetpoint, 20, 250, 200, 30);
     SET_POS(g_hwndTau, 20, 300, 200, 30);
+    SET_POS(g_hwndDampingSlider, 20, 350, 200, 30);
 
-    // 静态文本标签（宽50-80，高20）
+    // 值的位置（宽50-80，高20）
     SET_POS(g_hwndKpValue, 100, 20, 60, 20);
     SET_POS(g_hwndKiValue, 100, 70, 60, 20);
     SET_POS(g_hwndKdValue, 100, 120, 60, 20);
     SET_POS(g_hwndSetpointValue, 100, 230, 60, 20);
     SET_POS(g_hwndTauValue, 100, 280, 60, 20);
+    SET_POS(g_hwndDampingValue, 100, 330, 60, 20);
 
-    // 静态文本标签（宽50-80，高20）
+    // 文本标签（宽50-80，高20）
     SET_POS(g_hwndKpLabel, 20, 20, 50, 20);
     SET_POS(g_hwndKiLabel, 20, 70, 50, 20);
     SET_POS(g_hwndKdLabel, 20, 120, 50, 20);
     SET_POS(g_hwndSetpointLabel, 20, 230, 80, 20);
     SET_POS(g_hwndTauLabel, 20, 280, 50, 20);
+    SET_POS(g_hwndDampingLabel, 20, 330, 50, 20);
 
     // 按钮
     SET_POS(g_hwndResetBtn, 20, 170, 150, 30);
     SET_POS(g_hwndPauseBtn, 20, 200, 150, 30);
+    SET_POS(g_hwndSystemType, 20, 380, 150, 60);
 
     // 图表（原始: x=250, y=20, w=620, h=420）
     SET_POS(g_hwndChart, 250, 20, 620, 420);
@@ -299,29 +386,76 @@ void DrawChart(HDC hdc, const RECT& rc) {
         assert(g_timeVals.size() == g_spVals.size());
         assert(g_timeVals.size() == g_uVals.size());
 
-        // 动态 Y 轴范围
-        float yMin = 0.0f;
-        float yMax = 2.0f;
+        //// 动态 Y 轴范围
+        //float yMin = 0.0f;
+        //float yMax = 2.0f;
 
-        float minVal = *std::min_element(g_pvVals.begin(), g_pvVals.end());
-        float maxVal = *std::max_element(g_pvVals.begin(), g_pvVals.end());
-        maxVal = std::max(maxVal, g_setpoint);
-        if (!g_uVals.empty()) {
-            maxVal = std::max(maxVal, *std::max_element(g_uVals.begin(), g_uVals.end()));
+        //float minVal = *std::min_element(g_pvVals.begin(), g_pvVals.end());
+        //float maxVal = *std::max_element(g_pvVals.begin(), g_pvVals.end());
+        //maxVal = std::max(maxVal, g_setpoint);
+        //if (!g_uVals.empty()) {
+        //    maxVal = std::max(maxVal, *std::max_element(g_uVals.begin(), g_uVals.end()));
+        //}
+
+        //const float margin = std::max(0.1f, (maxVal - minVal) * 0.1f);
+        //yMin = std::max(0.0f, minVal - margin);
+        //yMax = maxVal + margin;
+        
+        
+        // === 计算全局 Y 轴范围（包含 PV 和 U 的负值）===
+        float globalMin = 0.0f;   // 默认下限
+        float globalMax = 2.0f;   // 默认上限
+
+        bool hasData = false;
+
+        if (!g_pvVals.empty()) {
+            float pvMin = *std::min_element(g_pvVals.begin(), g_pvVals.end());
+            float pvMax = *std::max_element(g_pvVals.begin(), g_pvVals.end());
+            globalMin = std::min(globalMin, pvMin);
+            globalMax = std::max(globalMax, pvMax);
+            hasData = true;
         }
 
-        const float margin = std::max(0.1f, (maxVal - minVal) * 0.1f);
-        yMin = std::max(0.0f, minVal - margin);
-        yMax = maxVal + margin;
+        // Setpoint 可能高于所有 PV
+        globalMax = std::max(globalMax, g_setpoint);
 
-        // 时间窗口
-        const float tStart = g_simTime - TIME_WINDOW;
-        const float tEnd = g_simTime;
-        const float timeRange = (tEnd - tStart < 1e-5f) ? 1.0f : (tEnd - tStart);
+        if (!g_uVals.empty()) {
+            float uMin = *std::min_element(g_uVals.begin(), g_uVals.end());
+            float uMax = *std::max_element(g_uVals.begin(), g_uVals.end());
+            globalMin = std::min(globalMin, uMin);
+            globalMax = std::max(globalMax, uMax);
+            hasData = true;
+        }
+
+        float yMin, yMax;
+        if (hasData && globalMax > globalMin) {
+            const float margin = (globalMax - globalMin) * 0.1f;
+            yMin = globalMin - margin;
+            yMax = globalMax + margin;
+        }
+        else {
+            yMin = 0.0f;
+            yMax = 2.5f;
+        }
+
+        //// 时间窗口
+        //const float tStart = g_simTime - TIME_WINDOW;
+        //const float tEnd = g_simTime;
+        //const float timeRange = (tEnd - tStart < 1e-5f) ? 1.0f : (tEnd - tStart);
+        
+        // 时间范围：从 0 到当前仿真时间
+        const float tStart = 0.0f;
+        const float tEnd = std::max(1.0f, g_simTime); // 避免除零
+        const float timeRange = tEnd - tStart;
 
         // 坐标映射
+        //auto mapX = [&](float t) -> REAL {
+        //    return 10.0f + ((t - tStart) / timeRange) * static_cast<REAL>(width - 20);
+        //    };
+
+        // 坐标映射：t ∈ [0, g_simTime] → x ∈ [10, width-10]
         auto mapX = [&](float t) -> REAL {
-            return 10.0f + ((t - tStart) / timeRange) * static_cast<REAL>(width - 20);
+            return 10.0f + (t / timeRange) * static_cast<REAL>(width - 20);
             };
         auto mapY = [&](float y) -> REAL {
             return static_cast<REAL>(height) - 10.0f - ((y - yMin) / (yMax - yMin)) * static_cast<REAL>(height - 20);
@@ -338,7 +472,9 @@ void DrawChart(HDC hdc, const RECT& rc) {
 
         // Y 轴标签
         FontFamily fontFamily(L"Segoe UI");
-        Font labelFont(&fontFamily, 9, FontStyleRegular, UnitPixel);
+        float fontSizeLabel = 9.0f * g_scaleY;
+        fontSizeLabel = std::min(14.0f, 9.0f * g_scaleY);
+        Font labelFont(&fontFamily, fontSizeLabel, FontStyleRegular, UnitPixel);
         SolidBrush textBrush(Color::White);
         for (int i = 0; i <= 4; ++i) {
             const float yVal = yMin + (yMax - yMin) * i / 4.0f;
@@ -395,14 +531,16 @@ void DrawChart(HDC hdc, const RECT& rc) {
         
         FontFamily fontFamily(L"Segoe UI");
         SolidBrush textBrush(Color::White);
-        Font legendFont(&fontFamily, 12, FontStyleRegular, UnitPixel);
+        float fontSizeLegend = 9.0f * g_scaleY;
+        fontSizeLegend = std::min(12.0f, 9.0f * g_scaleY);
+        Font legendFont(&fontFamily, fontSizeLegend, FontStyleRegular, UnitPixel);
         graphics.DrawString(L"Setpoint", -1, &legendFont, PointF(legendX + 50, legendY + 5), &textBrush);
         graphics.DrawString(L"Process Variable", -1, &legendFont, PointF(legendX + 50, legendY + 5 + lineHeight), &textBrush);
         graphics.DrawString(L"Control Output", -1, &legendFont, PointF(legendX + 50, legendY + 5 + 2 * lineHeight), &textBrush);
     }
 
     // 双缓冲输出
-    BitBlt(hdc, rc.left, rc.top, width, height, hMemDC, 0, 0, SRCCOPY);
+    BitBlt(hdc, 0, 0, width, height, hMemDC, 0, 0, SRCCOPY);
 
     // 清理
     SelectObject(hMemDC, hOldBitmap);
@@ -423,7 +561,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
             DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
 
-        // 创建控件
+        // 滑块控件
         g_hwndKp = CreateWindow(TRACKBAR_CLASS, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS,
             20, 40, 200, 30, hwnd, nullptr, nullptr, nullptr);
         g_hwndKi = CreateWindow(TRACKBAR_CLASS, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS,
@@ -434,6 +572,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             20, 250, 200, 30, hwnd, nullptr, nullptr, nullptr);
         g_hwndTau = CreateWindow(TRACKBAR_CLASS, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS,
             20, 300, 200, 30, hwnd, nullptr, nullptr, nullptr);
+        g_hwndDampingSlider = CreateWindow(TRACKBAR_CLASS, L"", WS_CHILD | TBS_AUTOTICKS, 
+            20, 350, 200, 30, hwnd, nullptr, nullptr, nullptr);
+
 
         // 设置滑块范围
         SendMessage(g_hwndKp, TBM_SETRANGE, TRUE, MAKELONG(0, 100));
@@ -441,60 +582,100 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         SendMessage(g_hwndKd, TBM_SETRANGE, TRUE, MAKELONG(0, 100));
         SendMessage(g_hwndSetpoint, TBM_SETRANGE, TRUE, MAKELONG(0, 200));
         SendMessage(g_hwndTau, TBM_SETRANGE, TRUE, MAKELONG(1, 500));
+        SendMessage(g_hwndDampingSlider, TBM_SETRANGE, TRUE, MAKELONG(0, 200));
+
 
         // 初始位置
-        SendMessage(g_hwndKp, TBM_SETPOS, TRUE, 10);
+        SendMessage(g_hwndKp, TBM_SETPOS, TRUE, 50);
         SendMessage(g_hwndKi, TBM_SETPOS, TRUE, 10);
         SendMessage(g_hwndKd, TBM_SETPOS, TRUE, 10);
         SendMessage(g_hwndSetpoint, TBM_SETPOS, TRUE, 100);
-        SendMessage(g_hwndTau, TBM_SETPOS, TRUE, 100);
+        SendMessage(g_hwndTau, TBM_SETPOS, TRUE, 300);
+        SendMessage(g_hwndDampingSlider, TBM_SETPOS, TRUE, 30);
 
         // 标签
-        g_hwndKpLabel = CreateWindow(L"STATIC", L"Kp:", WS_CHILD | WS_VISIBLE, 20, 20, 50, 20, hwnd, nullptr, nullptr, nullptr);
-        g_hwndKiLabel = CreateWindow(L"STATIC", L"Ki:", WS_CHILD | WS_VISIBLE, 20, 70, 50, 20, hwnd, nullptr, nullptr, nullptr);
-        g_hwndKdLabel = CreateWindow(L"STATIC", L"Kd:", WS_CHILD | WS_VISIBLE, 20, 120, 50, 20, hwnd, nullptr, nullptr, nullptr);
-        g_hwndSetpointLabel = CreateWindow(L"STATIC", L"Setpoint:", WS_CHILD | WS_VISIBLE, 20, 230, 80, 20, hwnd, nullptr, nullptr, nullptr);
-        g_hwndTauLabel = CreateWindow(L"STATIC", L"Tau:", WS_CHILD | WS_VISIBLE, 20, 280, 50, 20, hwnd, nullptr, nullptr, nullptr);
-
+        g_hwndKpLabel = CreateWindow(L"STATIC", L"Kp:", WS_CHILD | WS_VISIBLE, 
+            20, 20, 50, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndKiLabel = CreateWindow(L"STATIC", L"Ki:", WS_CHILD | WS_VISIBLE, 
+            20, 70, 50, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndKdLabel = CreateWindow(L"STATIC", L"Kd:", WS_CHILD | WS_VISIBLE, 
+            20, 120, 50, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndSetpointLabel = CreateWindow(L"STATIC", L"Setpoint:", WS_CHILD | WS_VISIBLE, 
+            20, 230, 50, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndTauLabel = CreateWindow(L"STATIC", L"Tau:", WS_CHILD | WS_VISIBLE, 
+            20, 280, 50, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndDampingLabel = CreateWindow(L"STATIC", L"Damping:", WS_CHILD, 
+            20, 330, 50, 20, hwnd, nullptr, nullptr, nullptr);
+        
         // 设置字体
         if (g_hFont) {
+            //标签
             SendMessage(g_hwndKpLabel, WM_SETFONT, (WPARAM)g_hFont, TRUE);
             SendMessage(g_hwndKiLabel, WM_SETFONT, (WPARAM)g_hFont, TRUE);
             SendMessage(g_hwndKdLabel, WM_SETFONT, (WPARAM)g_hFont, TRUE);
             SendMessage(g_hwndSetpointLabel, WM_SETFONT, (WPARAM)g_hFont, TRUE);
             SendMessage(g_hwndTauLabel, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+            SendMessage(g_hwndDampingLabel, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+            //值
+            SendMessage(g_hwndKpValue, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+            SendMessage(g_hwndKiValue, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+            SendMessage(g_hwndKdValue, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+			SendMessageW(g_hwndSetpointValue, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+			SendMessageW(g_hwndTauValue, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+            SendMessageW(g_hwndDampingValue, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+            //按钮
+            SendMessageW(g_hwndSystemType, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+			SendMessageW(g_hwndResetBtn, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+			SendMessageW(g_hwndPauseBtn, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+            //滑块
+			SendMessageW(g_hwndDampingSlider, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+            //图表
+            SendMessageW(g_hwndChart, WM_SETFONT, (WPARAM)g_hFont, TRUE);
         }
 
 
         // 数值显示
-        g_hwndKpValue = CreateWindow(L"STATIC", L"1.00", WS_CHILD | WS_VISIBLE, 100, 20, 60, 20, hwnd, nullptr, nullptr, nullptr);
-        g_hwndKiValue = CreateWindow(L"STATIC", L"0.10", WS_CHILD | WS_VISIBLE, 100, 70, 60, 20, hwnd, nullptr, nullptr, nullptr);
-        g_hwndKdValue = CreateWindow(L"STATIC", L"0.01", WS_CHILD | WS_VISIBLE, 100, 120, 60, 20, hwnd, nullptr, nullptr, nullptr);
-        g_hwndSetpointValue = CreateWindow(L"STATIC", L"1.00", WS_CHILD | WS_VISIBLE, 100, 230, 60, 20, hwnd, nullptr, nullptr, nullptr);
-        g_hwndTauValue = CreateWindow(L"STATIC", L"1.00", WS_CHILD | WS_VISIBLE, 100, 280, 60, 20, hwnd, nullptr, nullptr, nullptr);
-
+        g_hwndKpValue = CreateWindow(L"STATIC", L"1.00", WS_CHILD | WS_VISIBLE, 
+            100, 20, 60, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndKiValue = CreateWindow(L"STATIC", L"0.10", WS_CHILD | WS_VISIBLE, 
+            100, 70, 60, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndKdValue = CreateWindow(L"STATIC", L"0.01", WS_CHILD | WS_VISIBLE, 
+            100, 120, 60, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndSetpointValue = CreateWindow(L"STATIC", L"1.00", WS_CHILD | WS_VISIBLE, 
+            100, 230, 60, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndTauValue = CreateWindow(L"STATIC", L"1.00", WS_CHILD | WS_VISIBLE, 
+            100, 280, 60, 20, hwnd, nullptr, nullptr, nullptr);
+        g_hwndDampingValue = CreateWindow(L"STATIC", L"0.70", WS_CHILD, 
+            100, 330, 60, 20, hwnd, nullptr, nullptr, nullptr);
+        
         // 按钮
         g_hwndResetBtn = CreateWindow(L"BUTTON", L"Reset Simulation", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             20, 170, 150, 30, hwnd, (HMENU)100, nullptr, nullptr);
         g_hwndPauseBtn = CreateWindow(L"BUTTON", L"Resume", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             20, 200, 150, 30, hwnd, (HMENU)101, nullptr, nullptr);
+        g_hwndSystemType = CreateWindow(L"COMBOBOX", L"",WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
+            20, 380, 150, 60, hwnd, (HMENU)300, nullptr, nullptr
+        );
+        // 添加选项
+        SendMessage(g_hwndSystemType, CB_ADDSTRING, 0, (LPARAM)L"First-Order");
+        SendMessage(g_hwndSystemType, CB_ADDSTRING, 0, (LPARAM)L"Second-Order");
+        SendMessage(g_hwndSystemType, CB_SETCURSEL, (WPARAM)1, 0); // 默认选中 Second-Order
 
         // 图表区域
         g_hwndChart = CreateWindow(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
             250, 20, 620, 420, hwnd, (HMENU)200, nullptr, nullptr);
+        
+		// 初始隐藏阻尼比控件（仅二阶系统可见）
+        ShowWindow(g_hwndDampingLabel, SW_HIDE);
+        ShowWindow(g_hwndDampingSlider, SW_HIDE);
+        ShowWindow(g_hwndDampingValue, SW_HIDE);
 
         // 初始化显示
         UpdateParamsFromSliders();
 
         // 启动定时器
         SetTimer(hwnd, 1, 20, nullptr); // 50 Hz
-
-        // 设置字体
-        if (g_hFont) {
-            SendMessage(g_hwndKp, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-            SendMessage(g_hwndKi, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-            SendMessage(g_hwndKd, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-        }
 
         UpdateLayout(hwnd);
         
@@ -508,6 +689,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
+        const int event = HIWORD(wParam);
+
+        if (id == 300 && event == CBN_SELCHANGE) { // 系统类型变更
+            UpdateParamsFromSliders(); // 会触发重置
+            InvalidateRect(g_hwndChart, nullptr, TRUE);
+        }
         if (id == 100) {
             ResetSimulation();
             InvalidateRect(g_hwndChart, nullptr, TRUE);
@@ -526,22 +713,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (wParam == 1 && !g_isPaused) {
             UpdateParamsFromSliders();
 
-            const float u = ComputePID(g_setpoint, g_plantX);
+            const float pv = GetProcessVariable();
+            const float u = ComputePID(g_setpoint, pv);
             UpdatePlant(u);
 
             g_timeVals.push_back(g_simTime);
-            g_pvVals.push_back(g_plantX);
+            g_pvVals.push_back(pv);
             g_spVals.push_back(g_setpoint);
             g_uVals.push_back(u);
             g_simTime += SIM_DT;
-
-            // 保留最近 TIME_WINDOW 秒数据
-            while (!g_timeVals.empty() && g_timeVals.front() < g_simTime - TIME_WINDOW) {
+            if (g_timeVals.size() > MAX_POINTS) {
+                // 可选：清空 or 报警
                 g_timeVals.erase(g_timeVals.begin());
                 g_pvVals.erase(g_pvVals.begin());
                 g_spVals.erase(g_spVals.begin());
                 g_uVals.erase(g_uVals.begin());
             }
+            //// 保留最近 TIME_WINDOW 秒数据
+            //while (!g_timeVals.empty() && g_timeVals.front() < g_simTime - TIME_WINDOW) {
+            //    g_timeVals.erase(g_timeVals.begin());
+            //    g_pvVals.erase(g_pvVals.begin());
+            //    g_spVals.erase(g_spVals.begin());
+            //    g_uVals.erase(g_uVals.begin());
+            //}
 
             InvalidateRect(g_hwndChart, nullptr, TRUE);
         }
